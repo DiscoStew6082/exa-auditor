@@ -6,6 +6,7 @@ import yaml
 
 RULE_FILE = Path(__file__).resolve().parents[1] / "rules" / "deprecations.yaml"
 EXTENSIONS = {".py", ".js", ".ts"}
+SKIP_DIRS = {"node_modules", "dist", "vendor", "build"}
 QUOTED_KEY = re.compile(r"""(["'])([A-Za-z_$][\w$]*)\1(?=\s*:)""")
 
 
@@ -22,6 +23,8 @@ def lint(directory):
 
     for path in sorted(directory.rglob("*")):
         if path.suffix not in EXTENSIONS or not path.is_file():
+            continue
+        if SKIP_DIRS.intersection(path.relative_to(directory).parts):
             continue
         with path.open(encoding="utf-8", errors="replace") as source:
             for number, line in enumerate(source, 1):

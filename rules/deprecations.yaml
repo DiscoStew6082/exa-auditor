@@ -1,0 +1,97 @@
+# Exa API deprecation rules. Source of truth:
+# https://exa.ai/docs/reference/deprecations (transcribed 2026-11-27)
+# status: deprecated | ignored | removed
+meta:
+  api: "https://api.exa.ai"
+  spec_version: "2.0.0"
+
+rules:
+  - id: findsimilar-endpoint
+    match: "/findSimilar"
+    kind: endpoint
+    status: deprecated
+    fix: Use POST /search with a query describing the source page.
+
+  - id: context-endpoint
+    match: "/context"
+    kind: endpoint
+    status: deprecated
+    fix: Use POST /search with highlights and assemble context in the application.
+
+  - id: use-autoprompt
+    match: "useAutoprompt"
+    kind: param
+    status: ignored
+    fix: Remove the parameter.
+
+  - id: include-exclude-text
+    match: "includeText|excludeText"
+    kind: param
+    status: deprecated
+    fix: Find exact mentions by checking the returned text/highlights.
+
+  - id: contents-context
+    match: "contents.context"
+    kind: param
+    status: deprecated
+    fix: Request highlights or text and assemble context from results[].
+
+  - id: contents-livecrawl
+    match: "contents.livecrawl|livecrawl"
+    kind: param
+    status: deprecated
+    fix: Use maxAgeHours.
+
+  - id: contents-subpages-on-search
+    match: "contents.subpages|contents.subpageTarget|subpageTarget"
+    kind: param
+    status: deprecated
+    fix: Pass result URLs to POST /contents with subpages/subpageTarget.
+
+  - id: crawled-before-date
+    match: "crawledBeforeDate"
+    kind: param
+    status: deprecated
+    fix: Rename to snapshotAsOf; do not send both.
+
+  - id: highlights-num-sentences
+    match: "numSentences"
+    kind: param
+    status: deprecated
+    fix: Use highlights.maxCharacters.
+
+  - id: highlights-per-url
+    match: "highlightsPerUrl"
+    kind: param
+    status: ignored
+    fix: Remove it; use highlights.maxCharacters to control excerpt length.
+
+  - id: crawl-date-filters
+    match: "startCrawlDate|endCrawlDate"
+    kind: param
+    status: ignored
+    fix: Use startPublishedDate / endPublishedDate.
+
+  - id: resolved-search-type
+    match: "resolvedSearchType"
+    kind: response-field
+    status: deprecated
+    fix: Can be an empty string; do not branch on it.
+
+  - id: highlight-scores
+    match: "highlightScores"
+    kind: response-field
+    status: removed   # removed May 1, 2026
+    fix: Use results[].highlights without scores.
+
+  - id: auto-score
+    match: "results[].score"
+    kind: response-field
+    status: removed   # with type "auto" only
+    fix: Auto search returns no relevance scores; use result order.
+
+  - id: category-tweet
+    match: "category\\s*[:=]\\s*[\"']tweet[\"']"
+    kind: param-value
+    status: removed   # returns HTTP 400
+    fix: Omit the category.

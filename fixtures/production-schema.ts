@@ -1,7 +1,9 @@
-// Reproduction of real production drift: the web-search tool schema as it
-// shipped in a 2024-era MCP server, carrying every parameter Exa later
-// deprecated. The linter must flag each marked line. highlightsNumSentences
-// is intentionally present WITHOUT a marker: it is the same deprecated
+// Reduced, adapted reproduction of observed production drift: the deprecated
+// parameters exactly as they appeared in a real production tool schema found
+// by a 2026 audit, with their deprecation-era descriptions preserved. This is
+// not a complete copy of that schema. Lines with "// expect: <rule-id>" must
+// be flagged; lines without must not be. highlightsNumSentences is
+// intentionally present WITHOUT a marker: it is the same deprecated
 // parameter flattened into camelCase, which string-boundary matching
 // deliberately does not flag (documented limitation).
 declare const Type: { Optional: <T>(v: T) => T; String: (o?: unknown, d?: unknown) => string; Number: (o?: unknown, d?: unknown) => number; Array: <T>(v: T, o?: unknown) => T[] };
@@ -25,7 +27,7 @@ const excludeText = Type.Optional( // expect: include-exclude-text
     description: "Exclude results containing ANY of these text strings",
   }),
 );
-const deprecatedHighlightsNumSentences = Type.Optional(
+const highlightsNumSentences = Type.Optional(
   Type.Number({
     description: "Deprecated: mapped to ~1333 chars/sentence.",
   }),

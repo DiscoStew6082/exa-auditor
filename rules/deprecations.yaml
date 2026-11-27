@@ -1,5 +1,7 @@
-# Exa API deprecation rules. Source of truth:
-# https://exa.ai/docs/reference/deprecations (transcribed 2026-11-27)
+# Exa API deprecation rules. Adapted (not exhaustively transcribed) from:
+# https://exa.ai/docs/reference/deprecations (2026-11-27)
+# This file covers 15 selected rule families. The docs page also documents
+# retired /research/* endpoints (HTTP 410), which are not covered here.
 # status: deprecated | ignored | removed
 meta:
   api: "https://api.exa.ai"
@@ -28,7 +30,7 @@ rules:
     match: "includeText|excludeText"
     kind: param
     status: deprecated
-    fix: Find exact mentions by checking the returned text/highlights.
+    fix: Find exact mentions by checking the returned text.
 
   - id: contents-context
     match: "contents.context"
@@ -70,7 +72,7 @@ rules:
     match: "startCrawlDate|endCrawlDate"
     kind: param
     status: ignored
-    fix: Use startPublishedDate / endPublishedDate.
+    fix: Use startPublishedDate / endPublishedDate, and only when filtering by publication date is actually intended.
 
   - id: resolved-search-type
     match: "resolvedSearchType"
@@ -87,7 +89,7 @@ rules:
   - id: auto-score
     match: "results[].score"
     kind: response-field
-    status: removed   # with type "auto" only
+    status: deprecated   # applies only to type "auto": responses carry no score field
     fix: Auto search returns no relevance scores; use result order.
 
   - id: category-tweet

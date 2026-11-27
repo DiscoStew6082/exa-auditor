@@ -33,9 +33,31 @@ def matches_case(case, status, content_type, body):
     if status != expected:
         return False
     if name == "answer-stream":
-        return content_type == "text/event-stream" and any(
-            line.startswith("data:") and line[5:].strip() not in {"", "[DONE]"}
-            for line in body.splitlines()
+        if content_type != "text/event-stream":
+            return False
+        events, completed = [], False
+        for line in body.splitlines():
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                completed = True
+                continue
+            if not payload:
+                continue
+            try:
+                event = json.loads(payload)
+            except ValueError:
+                return False
+            if isinstance(event, dict) and event.get("tag") == "ERROR":
+                return False
+            events.append(event)
+        if not events or not completed:
+            return False
+        return any(
+            isinstance(event, dict)
+            and any(isinstance(value, str) and value.strip() for value in event.values())
+            for event in events
         )
     try:
         data = json.loads(body)
@@ -44,14 +66,15 @@ def matches_case(case, status, content_type, body):
     if not isinstance(data, dict):
         return False
     if expected == 400:
-        return any("category" in value.lower() or "tweet" in value.lower()
-                   for value in (data.get("error"), data.get("message"))
-                   if isinstance(value, str))
+        text = json.dumps(data).lower()
+        return "tweet" in text and "no longer supported" in text
     if name == "answer-schema":
         answer = data.get("answer")
         return (isinstance(answer, dict) and answer.keys() == {"capital"}
                 and isinstance(answer["capital"], str) and bool(answer["capital"]))
-    return isinstance(data.get("results"), list) and bool(data["results"])
+    results = data.get("results")
+    return (isinstance(results, list) and bool(results)
+            and all(isinstance(item, dict) and item.get("url") for item in results))
 
 
 def run_case(opener, case, secret, output):

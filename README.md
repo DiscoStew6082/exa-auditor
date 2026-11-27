@@ -19,6 +19,8 @@ uv run --no-project --python 3.14 python3 -m exa_auditor harness
 
 Replace `fixtures` with the directory to scan. The linter reports one finding per matching rule per line in `.py`, `.js`, and `.ts` files. It matches text, not syntax, so comments and unrelated uses of the same names may also be reported.
 
+`fixtures/production-schema.ts` reproduces real production drift: a tool schema that shipped carrying every parameter Exa later deprecated. `tests/check_fixtures.py` asserts the linter flags each marked line, in order, and stays silent on the modern equivalents.
+
 The harness sends six live requests without retries or redirects. It exits nonzero if any case fails its expected status or response check; the intentional HTTP 400 counts as a pass. Each run replaces the six local `results/*.json` records, including the response body on HTTP errors and the SSE body as received. Authentication headers are not recorded, and `results/` is ignored by Git.
 
 ## Error KB

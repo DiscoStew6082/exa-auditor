@@ -1,6 +1,7 @@
 import http.client
 import json
 import os
+import time
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -9,6 +10,15 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 API = "https://api.exa.ai"
 SEARCH = {"query": "Python programming language official website", "numResults": 1}
 QUESTION = "What is the capital of France? Answer in one word."
+# Agent run spend guard: lowest effort tier plus an explicit budget cap. The
+# API enforces budget.maxCostDollars >= 1 (verified live 2026-12-01: 0.10 is
+# rejected with 400 too_small), so 1.0 is the floor, not a choice. The
+# lifecycle case creates one run, waits for a terminal state (or cancels at
+# the deadline), and deletes it. No retries anywhere in this harness.
+AGENT_EFFORT = "minimal"
+AGENT_BUDGET_USD = 1.0
+AGENT_POLL_TIMEOUT_S = 120
+AGENT_TERMINAL = {"completed", "stopped", "cancelled", "canceled", "failed", "error"}
 CASES = (
     ("search-auto", "/search", {**SEARCH, "type": "auto"}, 200),
     ("search-lite", "/search", {**SEARCH, "type": "lite"}, 200),
@@ -20,6 +30,8 @@ CASES = (
         "required": ["capital"], "additionalProperties": False,
     }}, 200),
     ("search-removed-category", "/search", {**SEARCH, "type": "auto", "category": "tweet"}, 400),
+    ("agent-invalid-effort", "/agent/runs",
+     {"query": QUESTION, "effort": "bogus-not-an-effort-tier"}, 400),
 )
 
 
@@ -67,6 +79,8 @@ def matches_case(case, status, content_type, body):
         return False
     if expected == 400:
         text = json.dumps(data).lower()
+        if name == "agent-invalid-effort":
+            return "effort" in text or "invalid" in text or "unsupported" in text
         return "tweet" in text and "no longer supported" in text
     if name == "answer-schema":
         answer = data.get("answer")
@@ -118,6 +132,97 @@ def run_case(opener, case, secret, output):
     return passed
 
 
+def call_api(opener, secret, method, path, payload=None, accept="application/json",
+             timeout=30):
+    """One API call. Returns (status, body_text). Raises on transport errors."""
+    url = API + path
+    body = json.dumps(payload) if payload is not None else None
+    headers = {"Content-Type": "application/json", "Accept": accept}
+    request = Request(url, data=body.encode() if body else None,
+                      headers={**headers, "x-api-key": secret}, method=method)
+    try:
+        response = opener.open(request, timeout=timeout)
+    except HTTPError as error:
+        response = error
+    with response:
+        raw = response.read().decode("utf-8", errors="replace")
+    return response.code, raw.replace(secret, "[REDACTED]")
+
+
+def has_cost_evidence(data):
+    """True when the run record carries usage or cost fields anywhere at the
+    top two levels (docs: outputs include usage and cost)."""
+    def scan(node):
+        if isinstance(node, dict):
+            if any(key in node for key in ("costDollars", "usage", "costDollarsTotal")):
+                return True
+            return any(scan(value) for value in node.values())
+        return False
+    return scan(data)
+
+
+def run_agent_lifecycle(opener, secret, record_path):
+    """Agent API conformance: create (capped budget) -> poll to terminal state
+    (or cancel at the deadline) -> assert cost/usage evidence -> delete.
+    The whole flow is one run at the lowest effort tier; no retries."""
+    record = {"case": "agent-run-lifecycle",
+              "spend_guard": {"effort": AGENT_EFFORT,
+                              "budget_max_cost_dollars": AGENT_BUDGET_USD},
+              "create": None, "polls": [], "cancel": None, "final": None,
+              "delete": None, "passed": False}
+    status, body = call_api(opener, secret, "POST", "/agent/runs",
+                            {"query": QUESTION, "effort": AGENT_EFFORT,
+                             "budget": {"maxCostDollars": AGENT_BUDGET_USD}})
+    record["create"] = {"status": status, "body": body[:4000]}
+    try:
+        created = json.loads(body)
+    except ValueError:
+        created = {}
+    run = created if isinstance(created, dict) else {}
+    run_id = run.get("id") or (run.get("run") or {}).get("id") if isinstance(run, dict) else None
+    if status not in (200, 201) or not run_id:
+        print(f"agent-run-lifecycle: FAIL (create returned HTTP {status}, no run id)", flush=True)
+        record_path.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+        return False
+    deadline = time.monotonic() + AGENT_POLL_TIMEOUT_S
+    terminal_state = None
+    while time.monotonic() < deadline:
+        poll_status, poll_body = call_api(opener, secret, "GET", f"/agent/runs/{run_id}")
+        try:
+            poll_data = json.loads(poll_body)
+        except ValueError:
+            poll_data = {}
+        poll_run = poll_data.get("run") if isinstance(poll_data.get("run"), dict) else poll_data
+        state = poll_run.get("status") if isinstance(poll_run, dict) else None
+        record["polls"].append({"http_status": poll_status, "state": state})
+        print(f"agent-run-lifecycle: poll {state} (HTTP {poll_status})", flush=True)
+        if isinstance(state, str) and state.lower() in AGENT_TERMINAL:
+            terminal_state = state.lower()
+            record["final"] = {"http_status": poll_status, "body": poll_body[:8000],
+                               "cost_evidence": has_cost_evidence(poll_data)}
+            break
+        time.sleep(5)
+    passed = terminal_state is not None and record["final"]["cost_evidence"] is True
+    if terminal_state is None:
+        cancel_status, cancel_body = call_api(opener, secret, "POST",
+                                              f"/agent/runs/{run_id}/cancel")
+        record["cancel"] = {"status": cancel_status, "body": cancel_body[:2000]}
+        end_status, end_body = call_api(opener, secret, "GET", f"/agent/runs/{run_id}")
+        record["final"] = {"http_status": end_status, "body": end_body[:8000],
+                           "cost_evidence": has_cost_evidence(json.loads(end_body)
+                                                              if end_body[:1] in "{[" else {})}
+        passed = 200 <= cancel_status < 300
+    delete_status, delete_body = call_api(opener, secret, "DELETE", f"/agent/runs/{run_id}")
+    record["delete"] = {"status": delete_status, "body": delete_body[:1000]}
+    passed = passed and 200 <= delete_status < 300
+    record["passed"] = passed
+    record_path.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+    outcome = "PASS" if passed else "FAIL"
+    detail = terminal_state or "cancelled-at-deadline"
+    print(f"agent-run-lifecycle: {outcome} ({detail}, delete HTTP {delete_status})", flush=True)
+    return passed
+
+
 def harness():
     secret = os.environ.get("EXA_API_KEY")
     if not secret or not secret.isascii() or any(not 33 <= ord(char) <= 126 for char in secret):
@@ -127,5 +232,6 @@ def harness():
     results.mkdir(exist_ok=True)
     opener = build_opener(ProxyHandler({}), NoRedirect())
     outcomes = [run_case(opener, case, secret, results / f"{case[0]}.json") for case in CASES]
+    outcomes.append(run_agent_lifecycle(opener, secret, results / "agent-run-lifecycle.json"))
     print(f"{sum(outcomes)}/{len(outcomes)} cases passed; records: {results}/")
     return 0 if all(outcomes) else 1

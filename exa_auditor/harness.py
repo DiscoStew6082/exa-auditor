@@ -18,6 +18,7 @@ QUESTION = "What is the capital of France? Answer in one word."
 AGENT_EFFORT = "minimal"
 AGENT_BUDGET_USD = 1.0
 AGENT_POLL_TIMEOUT_S = 120
+AGENT_CANCEL_TIMEOUT_S = 60
 AGENT_TERMINAL = {"completed", "stopped", "cancelled", "canceled", "failed", "error"}
 CASES = (
     ("search-auto", "/search", {**SEARCH, "type": "auto"}, 200),
@@ -161,15 +162,40 @@ def has_cost_evidence(data):
     return scan(data)
 
 
-def run_agent_lifecycle(opener, secret, record_path):
-    """Agent API conformance: create (capped budget) -> poll to terminal state
-    (or cancel at the deadline) -> assert cost/usage evidence -> delete.
-    The whole flow is one run at the lowest effort tier; no retries."""
-    record = {"case": "agent-run-lifecycle",
-              "spend_guard": {"effort": AGENT_EFFORT,
-                              "budget_max_cost_dollars": AGENT_BUDGET_USD},
-              "create": None, "polls": [], "cancel": None, "final": None,
-              "delete": None, "passed": False}
+def sweep_orphan_runs(opener, secret, record):
+    """Delete leftover harness runs from interrupted executions. Conservative
+    match — exact same query text and effort tier — so unrelated runs on the
+    account are never touched."""
+    status, body = call_api(opener, secret, "GET", "/agent/runs?limit=50")
+    entry = {"list_status": status, "removed": []}
+    record["orphan_sweep"] = entry
+    try:
+        data = json.loads(body)
+    except ValueError:
+        entry["list_body"] = body[:1000]
+        return
+    items = data.get("data") if isinstance(data, dict) else data
+    if items is None and isinstance(data, dict):
+        items = data.get("runs")
+    if not isinstance(items, list):
+        entry["list_body"] = body[:1000]
+        return
+    for item in items:
+        if (isinstance(item, dict) and item.get("id")
+                and item.get("query") == QUESTION
+                and item.get("effort") == AGENT_EFFORT):
+            del_status, del_body = call_api(opener, secret, "DELETE",
+                                            f"/agent/runs/{item['id']}")
+            entry["removed"].append({"id": item["id"],
+                                     "status_at_list": item.get("status"),
+                                     "delete_status": del_status})
+    if entry["removed"]:
+        print(f"orphan sweep: removed {len(entry['removed'])} leftover run(s)",
+              flush=True)
+
+
+def create_agent_run(opener, secret, record):
+    """One create call. Returns (run_id, http_status)."""
     status, body = call_api(opener, secret, "POST", "/agent/runs",
                             {"query": QUESTION, "effort": AGENT_EFFORT,
                              "budget": {"maxCostDollars": AGENT_BUDGET_USD}})
@@ -179,15 +205,17 @@ def run_agent_lifecycle(opener, secret, record_path):
     except ValueError:
         created = {}
     run = created if isinstance(created, dict) else {}
-    run_id = run.get("id") or (run.get("run") or {}).get("id") if isinstance(run, dict) else None
-    if status not in (200, 201) or not run_id:
-        print(f"agent-run-lifecycle: FAIL (create returned HTTP {status}, no run id)", flush=True)
-        record_path.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
-        return False
-    deadline = time.monotonic() + AGENT_POLL_TIMEOUT_S
-    terminal_state = None
+    run_id = run.get("id") or (run.get("run") or {}).get("id")
+    return run_id, status
+
+
+def poll_agent_run(opener, secret, run_id, record, timeout_s):
+    """Poll GET /agent/runs/{id} until a terminal state or the deadline.
+    Returns (terminal_state, final_record_or_None)."""
+    deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        poll_status, poll_body = call_api(opener, secret, "GET", f"/agent/runs/{run_id}")
+        poll_status, poll_body = call_api(opener, secret, "GET",
+                                          f"/agent/runs/{run_id}")
         try:
             poll_data = json.loads(poll_body)
         except ValueError:
@@ -195,14 +223,51 @@ def run_agent_lifecycle(opener, secret, record_path):
         poll_run = poll_data.get("run") if isinstance(poll_data.get("run"), dict) else poll_data
         state = poll_run.get("status") if isinstance(poll_run, dict) else None
         record["polls"].append({"http_status": poll_status, "state": state})
-        print(f"agent-run-lifecycle: poll {state} (HTTP {poll_status})", flush=True)
+        print(f"  poll {state} (HTTP {poll_status})", flush=True)
         if isinstance(state, str) and state.lower() in AGENT_TERMINAL:
-            terminal_state = state.lower()
-            record["final"] = {"http_status": poll_status, "body": poll_body[:8000],
-                               "cost_evidence": has_cost_evidence(poll_data)}
-            break
+            return state.lower(), {"http_status": poll_status, "body": poll_body[:8000],
+                                   "cost_evidence": has_cost_evidence(poll_data)}
         time.sleep(5)
-    passed = terminal_state is not None and record["final"]["cost_evidence"] is True
+    return None, None
+
+
+def finish_agent_case(opener, secret, run_id, record, record_path, name, detail, passed):
+    """Delete the run, persist the record, print the verdict. Returns passed."""
+    delete_status, delete_body = call_api(opener, secret, "DELETE",
+                                          f"/agent/runs/{run_id}")
+    record["delete"] = {"status": delete_status, "body": delete_body[:1000]}
+    passed = passed and 200 <= delete_status < 300
+    record["passed"] = passed
+    record_path.write_text(json.dumps(record, ensure_ascii=False) + "\n",
+                           encoding="utf-8")
+    outcome = "PASS" if passed else "FAIL"
+    print(f"{name}: {outcome} ({detail}, delete HTTP {delete_status})", flush=True)
+    return passed
+
+
+def run_agent_lifecycle(opener, secret, record_path):
+    """Agent API conformance: sweep leftover runs, create (capped budget),
+    poll to terminal state (or cancel at the deadline), assert cost/usage
+    evidence, delete. One run at the lowest effort tier; no retries."""
+    record = {"case": "agent-run-lifecycle",
+              "spend_guard": {"effort": AGENT_EFFORT,
+                              "budget_max_cost_dollars": AGENT_BUDGET_USD},
+              "orphan_sweep": None, "create": None, "polls": [], "cancel": None,
+              "final": None, "delete": None, "passed": False}
+    sweep_orphan_runs(opener, secret, record)
+    run_id, status = create_agent_run(opener, secret, record)
+    if status not in (200, 201) or not run_id:
+        print(f"agent-run-lifecycle: FAIL (create returned HTTP {status}, no run id)",
+              flush=True)
+        record["passed"] = False
+        record_path.write_text(json.dumps(record, ensure_ascii=False) + "\n",
+                               encoding="utf-8")
+        return False
+    terminal_state, final = poll_agent_run(opener, secret, run_id, record,
+                                           AGENT_POLL_TIMEOUT_S)
+    record["final"] = final
+    passed = (terminal_state is not None and final is not None
+              and final["cost_evidence"] is True)
     if terminal_state is None:
         cancel_status, cancel_body = call_api(opener, secret, "POST",
                                               f"/agent/runs/{run_id}/cancel")
@@ -212,15 +277,39 @@ def run_agent_lifecycle(opener, secret, record_path):
                            "cost_evidence": has_cost_evidence(json.loads(end_body)
                                                               if end_body[:1] in "{[" else {})}
         passed = 200 <= cancel_status < 300
-    delete_status, delete_body = call_api(opener, secret, "DELETE", f"/agent/runs/{run_id}")
-    record["delete"] = {"status": delete_status, "body": delete_body[:1000]}
-    passed = passed and 200 <= delete_status < 300
-    record["passed"] = passed
-    record_path.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
-    outcome = "PASS" if passed else "FAIL"
-    detail = terminal_state or "cancelled-at-deadline"
-    print(f"agent-run-lifecycle: {outcome} ({detail}, delete HTTP {delete_status})", flush=True)
-    return passed
+    return finish_agent_case(opener, secret, run_id, record, record_path,
+                             "agent-run-lifecycle",
+                             terminal_state or "cancelled-at-deadline", passed)
+
+
+def run_agent_cancel_path(opener, secret, record_path):
+    """Deliberately exercises the cancellation branch: create, cancel
+    immediately, require the cancellation to be acknowledged, the run to reach
+    a terminal state, and deletion to succeed."""
+    record = {"case": "agent-cancel-path",
+              "spend_guard": {"effort": AGENT_EFFORT,
+                              "budget_max_cost_dollars": AGENT_BUDGET_USD},
+              "orphan_sweep": None, "create": None, "cancel": None,
+              "polls": [], "final": None, "delete": None, "passed": False}
+    sweep_orphan_runs(opener, secret, record)
+    run_id, status = create_agent_run(opener, secret, record)
+    if status not in (200, 201) or not run_id:
+        print(f"agent-cancel-path: FAIL (create returned HTTP {status}, no run id)",
+              flush=True)
+        record["passed"] = False
+        record_path.write_text(json.dumps(record, ensure_ascii=False) + "\n",
+                               encoding="utf-8")
+        return False
+    cancel_status, cancel_body = call_api(opener, secret, "POST",
+                                          f"/agent/runs/{run_id}/cancel")
+    record["cancel"] = {"status": cancel_status, "body": cancel_body[:2000]}
+    terminal_state, final = poll_agent_run(opener, secret, run_id, record,
+                                           AGENT_CANCEL_TIMEOUT_S)
+    record["final"] = final
+    passed = 200 <= cancel_status < 300 and terminal_state is not None
+    return finish_agent_case(opener, secret, run_id, record, record_path,
+                             "agent-cancel-path",
+                             terminal_state or "no-terminal-state", passed)
 
 
 def harness():
@@ -233,5 +322,6 @@ def harness():
     opener = build_opener(ProxyHandler({}), NoRedirect())
     outcomes = [run_case(opener, case, secret, results / f"{case[0]}.json") for case in CASES]
     outcomes.append(run_agent_lifecycle(opener, secret, results / "agent-run-lifecycle.json"))
+    outcomes.append(run_agent_cancel_path(opener, secret, results / "agent-cancel-path.json"))
     print(f"{sum(outcomes)}/{len(outcomes)} cases passed; records: {results}/")
     return 0 if all(outcomes) else 1

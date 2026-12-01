@@ -38,15 +38,16 @@ Server-side aliasing is a second blind spot that no scanner over the wrapper cod
 | `answer-schema` | `POST /answer` with `outputSchema`; HTTP 200 and an answer object containing only a nonempty `capital` string. |
 | `search-removed-category` | `POST /search` with `category: tweet`; HTTP 400 with the removal diagnostic. |
 | `agent-invalid-effort` | `POST /agent/runs` with an invalid `effort`; HTTP 400 with rejection evidence. |
-| `agent-run-lifecycle` | Create one run with `effort: minimal` and `budget.maxCostDollars: 1`, poll it, then delete it. See the two pass paths below. |
+| `agent-run-lifecycle` | Sweep leftover harness runs, create one run with `effort: minimal` and `budget.maxCostDollars: 1`, poll it, then delete it. See the Agent lifecycle proof below. |
+| `agent-cancel-path` | Sweep leftover harness runs, create one run, cancel it immediately, require a 2xx cancellation acknowledgment, poll to a terminal state, then delete it. |
 
-The harness does not retry or follow redirects. It exits nonzero on failure; both intentional HTTP 400 responses count as passes when their checks match. A successful harness run writes eight `results/*.json` records, including HTTP error and SSE bodies as received (with secrets redacted). The lifecycle record includes poll statuses and bounded response excerpts. Authentication headers are not recorded, and `results/` is ignored by Git.
+The harness does not retry or follow redirects. It exits nonzero on failure; both intentional HTTP 400 responses count as passes when their checks match. A successful harness run writes nine `results/*.json` records, including HTTP error and SSE bodies as received (with secrets redacted). The lifecycle record includes poll statuses and bounded response excerpts. Authentication headers are not recorded, and `results/` is ignored by Git. Each agent case starts by listing the account's agent runs and deleting any leftover run whose query and effort exactly match the harness's own signature, so an interrupted execution cannot strand billed runs; the sweep never touches runs with a different query or effort.
 
 ### Agent lifecycle proof
 
-The primary path requires a terminal state with cost or usage fields present and a 2xx DELETE. If polling reaches its 120-second deadline without a terminal state, the fallback calls cancel, fetches the run once more, and attempts deletion. The fallback pass checks are a 2xx cancellation acknowledgment and a 2xx DELETE; it records cost/usage evidence if present but does not require it or verify a terminal state. Cleanup is not guaranteed if the process is interrupted.
+The primary path requires a terminal state with cost or usage fields present and a 2xx DELETE. If polling reaches its 120-second deadline without a terminal state, the fallback calls cancel, fetches the run once more, and attempts deletion. The fallback pass checks are a 2xx cancellation acknowledgment and a 2xx DELETE; it records cost/usage evidence if present but does not require it or verify a terminal state.
 
-On 2026-12-01 all eight cases passed. Agent creation returned HTTP 200 with a flat run object. The next three GETs returned HTTP 200: `running`, `running`, then `completed`. The terminal response reported top-level `usage.searches: 3` and `costDollars.total: 0.012` USD. DELETE returned HTTP 200 with `deleted: true`; a separate verification GET returned HTTP 404 `RUN_NOT_FOUND`. That GET is not part of the harness, and the cancellation fallback was not exercised.
+On 2026-12-01 all nine cases passed. Agent creation returned HTTP 200 with a flat run object. The next three GETs returned HTTP 200: `running`, `running`, then `completed`. The terminal response reported top-level `usage.searches: 3` and `costDollars.total: 0.012` USD. DELETE returned HTTP 200 with `deleted: true`; a separate verification GET returned HTTP 404 `RUN_NOT_FOUND`. That GET is not part of the harness. The cancellation branch is exercised directly by `agent-cancel-path` on every run.
 
 ## Error KB
 

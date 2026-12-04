@@ -1,74 +1,68 @@
 # exa-auditor
 
-Two small tools against the Exa Public API v2 (`https://api.exa.ai`):
+Two tools for the Exa Public API v2 (`https://api.exa.ai`):
 
-1. **Linter** — scans a codebase for deprecated/removed Exa API usage and flags each hit with `file:line` and the documented replacement. The rule source is `rules/deprecations.yaml`, adapted from https://exa.ai/docs/reference/deprecations (2026-11-27): 15 selected rule families; the page also documents retired `/research/*` endpoints (HTTP 410), not covered here.
-2. **Conformance harness** — nine live cases covering Search, Contents, Answer, and Agent runs, including two intentional HTTP 400 responses. Writes local evidence to `results/`.
-
-Search, Contents, and Answer endpoints (v2): `POST /search`, `POST /contents` (max 100 urls/ids, `ids` or `urls` not both), `POST /answer` (models: `exa`, `exa-pro`, `exa-research`, `exa-fast`; SSE streaming; JSON Schema `outputSchema`). `/findSimilar` still responds but is deprecated — do not use it in new code.
+- **Linter:** reports deprecated or removed usage as `file:line` with a suggested replacement. [The rule table](rules/deprecations.yaml) covers 15 selected families, adapted from [Exa's deprecation reference](https://exa.ai/docs/reference/deprecations) on 2026-11-27. It does not cover the retired `/research/*` endpoints.
+- **Conformance harness:** runs nine live cases for Search, Contents, Answer, and Agent runs, then writes local evidence to `results/`.
 
 ## Usage
 
-Run from the repository root with Python 3.14. The linter needs PyYAML; the harness uses only the standard library.
+Run from the repository root. This example uses Python 3.14. The linter needs PyYAML; the harness uses only the standard library.
 
 ```sh
 uv run --no-project --python 3.14 --with pyyaml python3 -m exa_auditor lint fixtures
-# With EXA_API_KEY already set in the environment:
+```
+
+Replace `fixtures` with the directory to scan. The linter reports one finding per matching rule per line in `.py`, `.js`, and `.ts` files.
+
+**Live run: use only an account you are authorized to test and incur charges on.** Set `EXA_API_KEY` in your environment before running the harness. Do not put the key in source, command arguments, or shared logs. The Agent lifecycle and cancellation cases each create one run with `effort: minimal` and `budget.maxCostDollars: 1`, then attempt to delete that run. The budget is a cap requested from Exa, not a fee or proof of what Exa will bill. Even immediate cancellation can incur charges. Read [Orphan cleanup](#orphan-cleanup) before running.
+
+```sh
 uv run --no-project --python 3.14 python3 -m exa_auditor harness
 ```
 
-Replace `fixtures` with the directory to scan. The linter reports one finding per matching rule per line in `.py`, `.js`, and `.ts` files. It matches text, not syntax, so comments and unrelated uses of the same names may also be reported.
-
 ## Scope and limitations
 
-The linter is a text-pattern scanner, not an AST parser, so a clean result means "no flagged patterns found", not "fully conforms to the current API". Known false negatives: deprecated parameters nested under a `contents` object written as separate object keys, camelCase-flattened names such as `highlightsNumSentences`, response-field paths broken across code (the rules match the documented `results[].score` spelling), and `subpageTarget`, which is only deprecated on `/search` but valid on `/contents`, so the rule cannot be scoped by endpoint. A conformance claim needs the live harness, not the linter alone.
+The linter matches text, not syntax. It can flag comments and unrelated code, and miss nested keys on separate lines, flattened names such as `highlightsNumSentences`, or response paths split across lines. It flags `subpageTarget` without endpoint context: it is deprecated on `/search`, but the same name on `/contents` can be a false positive. A clean scan only means no flagged patterns were found. Live cases provide sampled evidence, not full API conformance.
 
-Server-side aliasing is a second blind spot that no scanner over the wrapper code can close: Exa's hosted MCP layer maps flattened parameter names to deprecated REST parameters (`subpages` → `contents.subpages`, `contextMaxCharacters` → `contents.context` on `/search`). In a 2026 audit these were caught only by cross-checking Exa's public MCP server source against the deprecation docs, not by this linter; they were removed from the audited wrapper manually.
-
-`fixtures/production-schema.ts` is a reduced, adapted reproduction of the deprecated parameters that a 2026 audit found in a real production tool schema, with their deprecation-era descriptions preserved. It is not a complete copy of that schema and does not cover every parameter Exa has deprecated. `tests/check_fixtures.py` asserts the linter flags each marked line — same file, line, order, rule, and fix text — and stays silent on the modern equivalents.
+Local scanning cannot see a hosted wrapper's server-side alias translation. Check the hosted mapping against the deprecation reference before assuming a flattened parameter is safe. [The production-schema fixture](fixtures/production-schema.ts) is a reduced, adapted reproduction of parameters found in a 2026 production audit, with their deprecation-era descriptions preserved. [The fixture checker](tests/check_fixtures.py) compares the marked findings by file basename, line, order, rule, and fix text and checks for unexpected findings.
 
 ## Live conformance cases
 
-| Case | Request and pass condition |
-| --- | --- |
-| `search-auto` | `POST /search` with `type: auto`; HTTP 200 and nonempty results, each with a truthy `url` field. |
-| `search-lite` | `POST /search` with `type: lite`; HTTP 200 and nonempty results, each with a truthy `url` field. |
-| `contents-urls` | `POST /contents` with `urls`; HTTP 200 and nonempty results, each with a truthy `url` field. |
-| `answer-stream` | `POST /answer` with `stream: true`; HTTP 200 and `text/event-stream` with at least one event carrying a nonempty string field, no `ERROR`-tagged event, and `[DONE]`. |
-| `answer-schema` | `POST /answer` with `outputSchema`; HTTP 200 and an answer object containing only a nonempty `capital` string. |
-| `search-removed-category` | `POST /search` with `category: tweet`; HTTP 400 with the removal diagnostic. |
-| `agent-invalid-effort` | `POST /agent/runs` with an invalid `effort`; HTTP 400 whose body names the `effort` field as invalid. |
-| `agent-run-lifecycle` | Scan for leftover harness-signature runs (report-only), create one run with `effort: minimal` and `budget.maxCostDollars: 1`, poll it, then delete it. See the Agent lifecycle proof below. |
-| `agent-cancel-path` | Scan for leftover harness-signature runs (report-only), create one run, cancel it immediately, require a 2xx cancellation acknowledgment and a cancellation terminal state, then delete it. |
+The harness samples result URLs from `POST /search` (`auto` and `lite`) and `POST /contents` (`urls`), and tests SSE streaming and JSON Schema `outputSchema` on `POST /answer`. Do not use deprecated `/findSimilar` in new code. Two deliberate HTTP 400 cases check for diagnostics about the removed `tweet` category and an unsupported Agent `effort`. See [the harness source](exa_auditor/harness.py) for exact requests and pass conditions.
 
-The harness does not retry or follow redirects. It exits nonzero on failure; both intentional HTTP 400 responses count as passes when their checks match. A successful harness run writes nine `results/*.json` records. Response bodies are stored parsed and re-serialized after redaction of the API key, including decoded values; raw response text is never retained (a JSON body can encode key characters as unicode escapes that a plain text replacement cannot see). Authentication headers are not recorded, and `results/` is ignored by Git. Each agent case starts by listing the account's agent runs and REPORTING any run whose query and effort exactly match the harness's own signature; it never deletes them automatically. The API exposes no ownership metadata, so an automated delete could remove a run created by a human or a concurrent execution on the same account. The scan paginates with the cursor while the API returns one and records `complete: false` with a note when it cannot finish, instead of silently claiming coverage. Cleaning up a stranded run from an interrupted execution is a deliberate manual step: find its id in the `orphan_scan` report and `DELETE /agent/runs/{id}` yourself after confirming from `status` and `createdAt` that it is yours.
+No redirects are followed and requests are not automatically retried. Agent polling issues repeated GETs by design. An expected 400 passes only if its diagnostic matches; any failed case makes the command exit nonzero. A successful run writes nine JSON records.
+
+Keep `results/` private. It is ignored by Git, not protected from disclosure. The harness omits request authentication headers from evidence. Standard case bodies and Agent create and terminal poll bodies use bounded, parsed and scrubbed evidence or omit it. Agent cancel and delete records can retain text excerpts after literal key replacement. Redaction is not comprehensive; do not publish the raw records.
+
+### Orphan cleanup
+
+Before each Agent case, a **report-only** scan looks for the harness's exact query and effort on the account. It never deletes matches. The scan follows cursors for up to ten pages and marks handled list errors, invalid JSON, unrecognized response formats, and a cursor still present at the limit as `complete: false` with a note. A transport exception fails the case. An empty scan does not prove account-wide absence.
+
+To clean up after an interrupted run, find its ID in `orphan_scan`. Compare the reported `status` and creation time (from `createdAt`) with your execution records. The listing does not establish ownership; those fields and a matching signature are clues, not proof. Never delete by signature alone. Manually send `DELETE /agent/runs/{id}` only after independently confirming it belongs to your interrupted run and that you are authorized to delete it. If in doubt, leave it untouched.
 
 ### Agent lifecycle proof
 
-The primary path requires a poll that returned HTTP 200 for this run's id, a `completed` terminal state, numeric cost or usage evidence (a legitimate zero counts; a bare key with `null` does not), and a 2xx DELETE. A `completed` run without cost evidence fails outright: it cannot be cancelled, so the fallback must not rescue it. On a polling timeout or a non-completed terminal state, the fallback cancels the run, polls again, and passes only when the cancellation acknowledgment was 2xx and the run reached a cancellation terminal state (`cancelled`, `canceled`, or `stopped`) — a `completed`, `failed`, or `error` state after a cancel request means cancellation lost the race and fails the case. A failed or unacknowledged DELETE fails the case in both paths, and cleanup is attempted in a `finally` block even when polling raises.
+The completion path requires an HTTP 200 poll for the same run ID, a `completed` state, and numeric cost or usage evidence. Zero counts; null and booleans do not. A completed run without that evidence fails outright. On timeout or a non-completed terminal state, the lifecycle case falls back to cancellation. Like the immediate-cancel case, it requires a 2xx cancel response and a subsequent poll confirming cancellation. That proves cancellation, not successful completion.
 
-On 2026-12-01, against this hardened harness, all nine cases passed live. Agent creation returned HTTP 200 with a flat run object. All three lifecycle polls returned HTTP 200 for the created run's id: `running`, `running`, then `completed`. The terminal response reported `usage.searches: 3` and `costDollars.total: 0.012` USD. DELETE returned HTTP 200 with `deleted: true`; a separate verification GET returned HTTP 404 `RUN_NOT_FOUND`. That GET is not part of the harness. Both agent cases' orphan scans reported `complete: true` with no leftovers. The cancellation branch is exercised directly by `agent-cancel-path` on every run: cancel returned HTTP 200, the poll confirmed `cancelled` with `stopReason: cancelled`, and the cancelled run also recorded `costDollars.total: 0.012` USD.
+Once the harness has a run ID, it attempts DELETE in a `finally` block, even if polling or cancellation fails. A missing or non-2xx acknowledgment fails the case. A 2xx is an acknowledgment, not an independent check that the run is gone.
+
+The recorded 2026-12-01 live run passed all nine cases, with Agent completion and cancellation confirmed in their respective cases. A separate GET after lifecycle cleanup returned 404; that verification GET is not part of the harness.
 
 ## Error KB
 
 ### 400 `INVALID_REQUEST_BODY`: removed `tweet` category
 
-With normal authentication, send `POST https://api.exa.ai/search` with this JSON body:
-
-```json
-{"query":"Python programming language official website","numResults":1,"type":"auto","category":"tweet"}
-```
-
-Observed response: `Invalid request body | The "tweet" category is no longer supported.`
-
-**Fix:** Omit `category`. The harness's matching `auto` request without it returned HTTP 200.
+Omit `category` from the Search request. The harness checks for the removal diagnostic, not a specific provider error code.
 
 ### 400 `INVALID_REQUEST`: Agent run schema rejection
 
-`POST /agent/runs` with `effort: "bogus-not-an-effort-tier"` returned HTTP 400 `INVALID_REQUEST`: `Request body does not match Agent run schema.` The detail reported `invalid_value` at `["effort"]` and listed `minimal`, `low`, `base`, `medium`, `high`, `xhigh`, `ultra`, and `auto` as valid options. Use a supported effort; the lifecycle case uses `minimal`.
-
-An earlier request with `budget.maxCostDollars: 0.10` returned the same status, code, and message. Its detail reported `too_small` at `["budget", "maxCostDollars"]`, minimum `1` (inclusive), with `Too small: expected number to be >=1`. Set the cap to at least `1`. The minimum is a floor on the cap, not a fee; the observed lifecycle run cost $0.012. The immediate-cancellation run was also not free: it reached `cancelled` after three searches and recorded the same $0.012.
+For an invalid `effort`, choose a supported value; the lifecycle case uses `minimal`. The historical probe also observed a minimum of $1 for `budget.maxCostDollars`. That is a floor on the requested cap, not a fee. Both Agent runs in the dated verification recorded a charge, including the cancelled run.
 
 ### 402 vs. 429: payment vs. throttling
 
-Per [Exa's error codes](https://exa.ai/docs/admin/error-codes), HTTP 402 indicates exhausted credits or budget; a missing API key can also trigger `X402_PAYMENT_REQUIRED`. Check credentials and available credits or budget rather than retrying unchanged. HTTP 429 indicates a rate or concurrency limit; respect `Retry-After` when present. Neither status was reproduced in this verification.
+See [Exa's error codes](https://exa.ai/docs/admin/error-codes). For a payment error, check credentials, credits, and budget before retrying unchanged. For throttling, follow the provider's retry guidance and honor `Retry-After` when present. The harness does not implement backoff and the dated verification did not reproduce either response.
+
+## License
+
+[MIT](LICENSE).

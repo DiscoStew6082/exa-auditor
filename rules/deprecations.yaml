@@ -1,5 +1,5 @@
 # Exa API deprecation rules. Adapted (not exhaustively transcribed) from:
-# https://exa.ai/docs/reference/deprecations (2026-11-27)
+# https://exa.ai/docs/reference/deprecations (2026-12-18)
 # This file covers 15 selected rule families. The docs page also documents
 # retired /research/* endpoints (HTTP 410), which are not covered here.
 # status: deprecated | ignored | removed
@@ -42,7 +42,7 @@ rules:
     match: "contents.livecrawl|livecrawl"
     kind: param
     status: deprecated
-    fix: Use maxAgeHours.
+    fix: "Use maxAgeHours instead; do not send both: always -> 0, never -> -1, fallback -> omit, preferred -> low value such as 1."
 
   - id: contents-subpages-on-search
     match: "contents.subpages|contents.subpageTarget|subpageTarget"
@@ -72,7 +72,7 @@ rules:
     match: "startCrawlDate|endCrawlDate"
     kind: param
     status: ignored
-    fix: Use startPublishedDate / endPublishedDate, and only when filtering by publication date is actually intended.
+    fix: Remove them.
 
   - id: resolved-search-type
     match: "resolvedSearchType"

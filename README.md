@@ -2,7 +2,7 @@
 
 Two tools for the Exa Public API v2 (`https://api.exa.ai`):
 
-- **Linter:** reports deprecated or removed usage as `file:line` with a suggested replacement. [The rule table](rules/deprecations.yaml) covers 15 selected families, adapted from [Exa's deprecation reference](https://exa.ai/docs/reference/deprecations) on 2026-11-27. It does not cover the retired `/research/*` endpoints.
+- **Linter:** reports deprecated or removed usage as `file:line` with a suggested replacement. [The rule table](rules/deprecations.yaml) covers 15 selected families, adapted from [Exa's deprecation reference](https://exa.ai/docs/reference/deprecations) on 2026-12-18. It does not cover the retired `/research/*` endpoints.
 - **Conformance harness:** runs nine live cases for Search, Contents, Answer, and Agent runs, then writes local evidence to `results/`.
 
 ## Usage
